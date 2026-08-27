@@ -307,6 +307,8 @@ def get_vllm_scheduler_block_size(
         for span in get_group_tokens_per_block(vllm_config, kv_cache_config)
         if span > 0
     ]
+    if not group_spans:
+        raise ValueError("no prefix-cacheable KV cache group to serve")
     scheduler_block_size = math.lcm(*group_spans)
     largest_group_span = max(group_spans)
     if scheduler_block_size > largest_group_span * _MAX_LCM_EXPANSION_FACTOR:
@@ -920,6 +922,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 f"group tokens_per_block {group_tokens_per_block} must be "
                 "non-negative with at least one cacheable group"
             )
+        # Engine group reported by the flat (single-group) L0 allocation
+        # telemetry: the first one that covers tokens.
+        self._primary_group_idx = group_tokens_per_block.index(cached_spans[0])
         # Smallest token count aligned to every group's paged-chunk
         # boundary; used to round down vLLM APC hit counts.
         self._hit_alignment_tokens = math.lcm(*cached_spans)
@@ -2111,9 +2116,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         For new requests: all allocated_block_ids and token_ids are new.
         For cached requests: only newly appended block_ids and token_ids.
-        The L0 allocation telemetry is flat today, so HMA reports engine group 0.
+        The L0 allocation telemetry is flat today, so HMA reports the first
+        engine group that covers tokens (group 0 unless it is a scratch group).
         """
         records: list[RequestAllocationRecord] = []
+        primary = self._primary_group_idx
 
         # New requests: send all tokens covering all allocated blocks so
         # the L0 metrics subscriber can correctly map each block to its
@@ -2122,9 +2129,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             tracker = self.request_trackers.get(new_request.req_id)
             if tracker is None:
                 continue
-            primary_block_ids = tracker.allocated_block_ids.get(0, [])
+            primary_block_ids = tracker.allocated_block_ids.get(primary, [])
             num_blocks = len(primary_block_ids)
-            total_tokens = num_blocks * self._group_tokens_per_block[0]
+            total_tokens = num_blocks * self._group_tokens_per_block[primary]
             records.append(
                 RequestAllocationRecord(
                     req_id=new_request.req_id,
@@ -2139,9 +2146,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # can correctly identify block content.
         cached_reqs = scheduler_output.scheduled_cached_reqs
         for idx, request_id in enumerate(cached_reqs.req_ids):
-            # The L0 subscriber works on the primary (group 0) block-id list.
+            # The L0 subscriber works on the primary group's block-id list.
             new_group_block_ids = cached_reqs.new_block_ids[idx]
-            new_block_ids = new_group_block_ids[0] if new_group_block_ids else []
+            new_block_ids = new_group_block_ids[primary] if new_group_block_ids else []
             if not new_block_ids:
                 continue
             tracker = self.request_trackers.get(request_id)
@@ -2149,9 +2156,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 continue
             # The new blocks sit at the end of the request's block list.
             # Compute the token range they cover.
-            total_blocks = len(tracker.allocated_block_ids.get(0, []))
+            total_blocks = len(tracker.allocated_block_ids.get(primary, []))
             num_new_blocks = len(new_block_ids)
-            tokens_per_block = self._group_tokens_per_block[0]
+            tokens_per_block = self._group_tokens_per_block[primary]
             start_token = (total_blocks - num_new_blocks) * tokens_per_block
             end_token = total_blocks * tokens_per_block
             new_token_ids = tracker.get_token_ids(start_token, end_token)
