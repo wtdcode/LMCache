@@ -103,10 +103,24 @@ def _declares_slot_compression(spec: KVCacheSpec) -> bool:
     ``lmcache.v1.common.kv_layer_groups``.
     """
     return (
-        getattr(spec, "tokens_per_state", 1) > 1
+        _tokens_per_state(spec) > 1
         or getattr(spec, "compress_ratio", 1) > 1
         or getattr(spec, "tq_slot_size", 0) > 0
     )
+
+
+def _tokens_per_state(spec: KVCacheSpec) -> int:
+    """Return the tokens one stored state covers, ``1`` when unpacked.
+
+    The base ``KVCacheSpec.tokens_per_state`` raises for specs without the
+    notion (e.g. raw HiSparse pages). Values below 1 (``MambaSpec`` uses
+    ``-1``; Whisper block pooling a ``Fraction``) are not slot packing.
+    """
+    try:
+        value = getattr(spec, "tokens_per_state", 1)
+    except NotImplementedError:
+        return 1
+    return int(value) if value >= 1 else 1
 
 
 def _num_states(spec: KVCacheSpec) -> int:
