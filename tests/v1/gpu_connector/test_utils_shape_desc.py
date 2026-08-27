@@ -343,6 +343,28 @@ def test_attempt_permute_puts_tied_size_one_dim_innermost(padding_per_block):
     assert out.data_ptr() == base.data_ptr()
 
 
+def test_attempt_permute_ignores_untied_size_one_dim_stride():
+    """A dim-0-padded view may carry any stride on a size-1 dim, e.g. vLLM's
+    manager-block view of a packed single-head cache keeps the head stride of
+    the kernel-block view it was built from. That stride addresses nothing,
+    so the view must be accepted as dim-0 padded rather than rejected as
+    interior padding."""
+    num_blocks, rows, head_size = 4, 48, 128
+    block_step = rows * head_size + 64
+    base = torch.empty(
+        num_blocks * block_step, dtype=torch.bfloat16, device=torch_device_type
+    )
+    logical = base.as_strided(
+        (num_blocks, 1, rows, head_size), (block_step, 32 * head_size, head_size, 1)
+    )
+
+    out = attempt_permute_to_contiguous_view(logical)
+
+    assert tuple(out.shape) == (num_blocks, 1, rows, head_size)
+    assert out.stride(0) == block_step
+    assert out.data_ptr() == base.data_ptr()
+
+
 def test_get_device_handles_every_kvcaches_shape():
     """get_device must work for every DiscoverableKVCache shape without format hints."""
     t = torch.empty(8, dtype=torch.bfloat16, device=torch_device_type)
