@@ -61,6 +61,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
     group_layer_specs,
     group_mamba_cache_mode,
     group_specs,
+    is_scratch_group,
 )
 from lmcache.v1.common.kv_format.contiguity import (
     attempt_permute_to_contiguous_view,
@@ -156,6 +157,9 @@ def validate_kv_cache_groups(kv_cache_config: KVCacheConfig | None) -> None:
     Rejected, with one aggregated error listing every offending group:
 
     - ``CrossAttentionSpec`` (encoder-decoder caches).
+    - Prefix-cacheable groups of an unknown kind: LMCache cannot tell how
+      their blocks map to tokens. Scratch groups are skipped; they are never
+      transferred.
     - Mamba groups with ``mamba_cache_mode`` other than ``"align"`` or
       ``"all"``: the remaining mode (``"none"``, which is vLLM prefix caching
       off) keeps no reusable per-block state snapshots.
@@ -181,6 +185,11 @@ def validate_kv_cache_groups(kv_cache_config: KVCacheConfig | None) -> None:
             mamba_cache_mode = group_mamba_cache_mode(group, spec)
             if kind == KVCacheSpecKind.CROSS_ATTENTION:
                 unsupported.append(f"group {group_idx}: CrossAttentionSpec")
+            elif kind == KVCacheSpecKind.UNKNOWN and not is_scratch_group(group):
+                unsupported.append(
+                    f"group {group_idx}: {type(spec).__name__} (unknown spec "
+                    "kind that declares prefix-cacheable KV)"
+                )
             elif kind == KVCacheSpecKind.MAMBA and mamba_cache_mode not in (
                 "align",
                 "all",

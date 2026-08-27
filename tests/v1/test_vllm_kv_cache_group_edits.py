@@ -65,6 +65,7 @@ class _SpecKind(Enum):
     CROSS_ATTENTION = "cross_attention"
     MAMBA = "mamba"
     MLA_ATTENTION = "mla_attention"
+    UNKNOWN = "unknown"
 
 
 @dataclass
@@ -961,3 +962,23 @@ def test_validate_accepts_mamba_group_by_prefix_caching(edits, prefix_caching):
     else:
         with pytest.raises(ValueError, match="mamba_cache_mode='none'"):
             edits.validate_kv_cache_groups(config)
+
+
+@pytest.mark.parametrize("prefix_cacheable", [True, False])
+def test_validate_rejects_unknown_kind_unless_scratch(edits, prefix_cacheable):
+    """LMCache cannot map blocks of an unknown kind to tokens, so such a group
+    is refused while vLLM prefix-caches it; a scratch group is never
+    transferred and passes."""
+    spec = SimpleNamespace(
+        kind=_SpecKind.UNKNOWN,
+        block_size=LOGICAL_BLOCK_SIZE,
+        page_size_bytes=1024,
+        prefix_cacheable=prefix_cacheable,
+    )
+    config = _Config(kv_cache_groups=[_Group(layer_names=["l0"], kv_cache_spec=spec)])
+
+    if prefix_cacheable:
+        with pytest.raises(ValueError, match="unknown spec kind"):
+            edits.validate_kv_cache_groups(config)
+    else:
+        edits.validate_kv_cache_groups(config)
