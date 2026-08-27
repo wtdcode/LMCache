@@ -322,6 +322,18 @@ def is_windowed_group(group: Any) -> bool:
     )
 
 
+def needs_retained_checkpoints(group: Any) -> bool:
+    """Return whether a prefix-cacheable group holds sliding-window or Mamba
+    layers: the groups whose reusable state exists only at the prefix-cache
+    checkpoints vLLM retains (``prefix_cache_retention_interval``)."""
+    if is_scratch_group(group):
+        return False
+    return any(
+        group_sliding_window(group, spec) is not None or _is_mamba_spec(spec)
+        for spec in group_specs(group)
+    )
+
+
 def tokens_per_group_block(group: Any, dcp_size: int) -> int:
     """Return the global tokens one block id of the group covers (see
     :func:`get_tokens_per_block`)."""

@@ -259,6 +259,47 @@ def test_mamba_alignment_uses_resolved_page_not_cli_block_size():
 
 
 @requires_vllm
+@pytest.mark.parametrize(
+    ("interval", "accepted"),
+    [(None, True), (2304, True), (1152, True), (0, False), (4608, False)],
+)
+def test_recurrent_groups_need_a_checkpoint_at_every_chunk_boundary(interval, accepted):
+    """Sparse retention leaves chunk boundaries without a Mamba state, so the
+    interval must divide the LMCache chunk; ``None`` retains densely."""
+    # First Party
+    from lmcache.integration.vllm.lmcache_mp_connector import (
+        validate_checkpoint_retention,
+    )
+
+    config = _geometry_config()
+    config.cache_config.prefix_cache_retention_interval = interval
+    kv_config = _hybrid_kv_cache_config()
+
+    if accepted:
+        validate_checkpoint_retention(config, kv_config, 2304)
+    else:
+        with pytest.raises(ValueError, match="prefix-cache-retention-interval"):
+            validate_checkpoint_retention(config, kv_config, 2304)
+
+
+@requires_vllm
+def test_attention_only_models_ignore_checkpoint_retention():
+    """Full-attention groups keep every block, whatever the retention."""
+    # First Party
+    from lmcache.integration.vllm.lmcache_mp_connector import (
+        validate_checkpoint_retention,
+    )
+
+    config = _geometry_config()
+    config.cache_config.prefix_cache_retention_interval = 0
+    kv_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=_attention_spec(16))]
+    )
+
+    validate_checkpoint_retention(config, kv_config, 256)
+
+
+@requires_vllm
 def test_dcp_interleave_participates_in_cache_identity():
     _, get_dcp_decorated_model_name, _, _ = _import_connector_geometry_helpers()
 

@@ -71,6 +71,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
     is_per_request_state_group,
     is_scratch_group,
     is_windowed_group,
+    needs_retained_checkpoints,
     tokens_per_group_block,
     vllm_mamba_cache_mode,
 )
@@ -482,6 +483,48 @@ def validate_mamba_step_alignment(
             f"advances at least one full block; got "
             f"max_num_batched_tokens={max_batched}, block_size={block_size}. "
             f"Set --max-num-batched-tokens to at least {block_size}."
+        )
+
+
+def validate_checkpoint_retention(
+    vllm_config: VllmConfig,
+    kv_cache_config: "KVCacheConfig | None",
+    lmcache_tokens_per_chunk: int,
+) -> None:
+    """Require a retained prefix-cache checkpoint at every LMCache chunk boundary.
+
+    Mamba and sliding-window groups keep reusable state only at the
+    checkpoints vLLM retains. Sparse retention
+    (``prefix_cache_retention_interval=0``) keeps just the latest replay
+    boundary, so stored chunks would carry null state pages and a hit ending
+    on one resumes from a wrong state.
+
+    Args:
+        vllm_config: The active vLLM configuration.
+        kv_cache_config: vLLM's resolved KV cache group configuration.
+        lmcache_tokens_per_chunk: Tokens per LMCache chunk.
+
+    Raises:
+        ValueError: If such a group exists and the retention interval is 0 or
+            does not divide the chunk size. ``None`` retains densely and
+            passes, as does a vLLM without the option.
+    """
+    if kv_cache_config is None or not any(
+        needs_retained_checkpoints(group) for group in kv_cache_config.kv_cache_groups
+    ):
+        return
+    interval = getattr(
+        vllm_config.cache_config, "prefix_cache_retention_interval", None
+    )
+    if not isinstance(interval, int):
+        return
+    if interval == 0 or lmcache_tokens_per_chunk % interval != 0:
+        raise ValueError(
+            "This model has recurrent or sliding-window KV cache groups; "
+            "LMCache needs a state checkpoint at every chunk boundary. "
+            "Set --prefix-cache-retention-interval to a divisor of the "
+            f"LMCache chunk size ({lmcache_tokens_per_chunk}, e.g. "
+            f"{lmcache_tokens_per_chunk}), got {interval}."
         )
 
 
@@ -974,6 +1017,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                         f"a multiple of group {engine_group_idx} "
                         f"tokens_per_block {tokens_per_block}"
                     )
+            validate_checkpoint_retention(
+                vllm_config, kv_cache_config, lmcache_tokens_per_chunk
+            )
             if self.lazy_offload:
                 self._lazy_offload_manager = LazyOffloadManager(
                     vllm_config.kv_transfer_config.kv_connector_extra_config,
