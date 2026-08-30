@@ -26,6 +26,10 @@ I/O queue depth on a single Python thread.
   for reads that use ``O_DIRECT`` because direct I/O bypasses the page cache.
 - ``max_capacity_gb`` (float, default ``0``): Maximum L2 capacity in GB
   for client-side usage tracking.  Default ``0`` disables tracking.
+- ``adopt_existing`` (bool, default ``true``): On startup, scan
+  ``base_path`` and seed usage tracking and eviction with the object files a
+  previous server run left there, oldest first.  Without it those files are
+  still served but never counted or evicted.
 - ``num_read_workers`` (int, default ``256``): Threads that run lookups
   and reads, and so the maximum reads in flight.  Lookups and reads go
   straight to these threads, so they do not queue behind writes on the
