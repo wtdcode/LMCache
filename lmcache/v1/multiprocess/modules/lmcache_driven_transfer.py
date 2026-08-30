@@ -506,7 +506,14 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             set_fd_resolver(None)
             self._fd_channel.close()
 
-    @request_handler()
+    # Client affinity, not SERIALIZED: registering a large engine (e.g.
+    # DeepSeek-V4 1M-context, 88 layers per worker) can take minutes, and
+    # SERIALIZED handlers run one at a time (inline in the ZMQ main loop), so
+    # eight workers registering in turn do not fit the connector's connect
+    # window and every other serialized request waits behind them. The
+    # affinity pool keeps each client's own requests ordered (register before
+    # store/retrieve) while different workers register concurrently.
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     def register_kv_cache(
         self,
         instance_id: int,
@@ -574,11 +581,13 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     "with the declared block size"
                 )
         now = time.monotonic()
-        # NOOP-register: an already-registered instance (e.g. a recovering
-        # worker re-registering on its first ping) refreshes its last-seen
-        # time so a stale entry is not reaped right after recovery. REGISTER
-        # is SERIALIZED on the MQ main loop, so it is the sole inserter.
-        with self._lock:
+
+        def refresh_existing() -> ContextEntry | None:
+            """Validate against the active registrations; caller holds the lock.
+
+            Returns the instance's entry with its liveness refreshed, or
+            ``None`` when the instance is not registered yet.
+            """
             existing = self._cache_contexts.get(instance_id)
             for registered_id, entry in self._cache_contexts.items():
                 same_context = (entry.model_name, entry.world_size) == (
@@ -590,9 +599,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         f"KV event profile conflicts with registration {registered_id} "
                         f"for model {model_name!r}, world size {world_size}"
                     )
-            if existing is not None and (
-                event_profile is not None or existing.event_profile is not None
-            ):
+            if existing is None:
+                return None
+            if event_profile is not None or existing.event_profile is not None:
                 if (existing.model_name, existing.world_size) != (
                     model_name,
                     world_size,
@@ -600,23 +609,30 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     raise InvalidRequestError(
                         "KV event registration instance context mismatch"
                     )
-            if existing is not None:
-                if (
-                    existing.model_name != model_name
-                    or existing.world_size != world_size
-                    or existing.chunk_size != chunk_size
-                ):
-                    raise ValueError(
-                        f"Instance {instance_id} is already registered with "
-                        f"model={existing.model_name!r}, "
-                        f"world_size={existing.world_size}, "
-                        f"chunk_size={existing.chunk_size}"
-                    )
-                existing.last_seen = now
-                logger.info(
-                    "Instance %d already registered; refreshing liveness",
-                    instance_id,
+            if (
+                existing.model_name != model_name
+                or existing.world_size != world_size
+                or existing.chunk_size != chunk_size
+            ):
+                raise ValueError(
+                    f"Instance {instance_id} is already registered with "
+                    f"model={existing.model_name!r}, "
+                    f"world_size={existing.world_size}, "
+                    f"chunk_size={existing.chunk_size}"
                 )
+            existing.last_seen = now
+            logger.info(
+                "Instance %d already registered; refreshing liveness",
+                instance_id,
+            )
+            return existing
+
+        # NOOP-register: an already-registered instance (e.g. a recovering
+        # worker re-registering on its first ping) refreshes its last-seen
+        # time so a stale entry is not reaped right after recovery.
+        with self._lock:
+            existing = refresh_existing()
+            if existing is not None:
                 return existing.event_profile
 
         # Build the context and layout descriptor outside the lock.
@@ -662,7 +678,18 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             cache_context.close()
             raise
 
+        # Registrations of different clients run concurrently on the affinity
+        # pool, so another one may have been admitted while this context was
+        # built: validate again before inserting.
         with self._lock:
+            try:
+                existing = refresh_existing()
+            except (InvalidRequestError, ValueError):
+                cache_context.close()
+                raise
+            if existing is not None:
+                cache_context.close()
+                return existing.event_profile
             self._cache_contexts[instance_id] = ContextEntry(
                 cache_context=cache_context,
                 model_name=model_name,
@@ -681,7 +708,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         )
         return event_profile
 
-    @request_handler()
+    @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
     def unregister_kv_cache(self, instance_id: int) -> None:
         """Unregister the KV cache tensors for a given GPU instance ID.
 
