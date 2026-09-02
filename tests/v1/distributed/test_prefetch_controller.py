@@ -1569,6 +1569,59 @@ class EvictionRacingL1Manager:
         return wrapped
 
 
+class StagingDroppingL1Manager:
+    """DramL1Manager wrapper emulating a force-delete of ``target_key``'s
+    staging buffer between its L2 load and the write->read transition."""
+
+    def __init__(self, inner: DramL1Manager, target_key: ObjectKey) -> None:
+        self._inner = inner
+        self._target_key = target_key
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._inner, name)
+        if name != "finish_write_and_reserve_read":
+            return attr
+
+        def wrapped(keys, *args, **kwargs):
+            if self._target_key in keys:
+                self._inner.delete([self._target_key], force=True)
+            return attr(keys, *args, **kwargs)
+
+        return wrapped
+
+
+class TestReadLockFailure:
+    @pytest.mark.parametrize(
+        ("fetching_policy", "expected"), [("full", [0, 2, 3]), ("prefix", [0])]
+    )
+    def test_loaded_key_without_read_lock_is_not_a_hit(
+        self, l1_manager, fetching_policy, expected
+    ):
+        """A loaded key whose write->read transition fails holds no read
+        lock, so advertising it would fail the reader's unsafe_read; it must
+        count as a miss and every advertised cell must be readable."""
+        layout = make_layout()
+        keys = [make_object_key(i) for i in range(4)]
+        adapter = make_adapter()
+        store_keys_in_l2(adapter, keys, layout)
+        racing = StagingDroppingL1Manager(l1_manager, keys[1])
+        ctrl = make_controller(racing, [adapter])  # type: ignore[arg-type]
+        ctrl.start()
+
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(keys, fetching_policy=fetching_policy)
+        )
+        result = wait_for_result(ctrl, req_id)
+
+        assert row_bits(result) == expected
+        held = [keys[i] for i in expected]
+        assert_read_locked(l1_manager, held)
+        assert_absent(l1_manager, [keys[1]])
+        l1_manager.finish_read(held)
+        ctrl.stop()
+        assert_l2_unlocked(adapter)
+
+
 class TestReservationFailures:
     @pytest.mark.parametrize(
         ("fetching_policy", "expected_rows"),

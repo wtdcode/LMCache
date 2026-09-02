@@ -1704,15 +1704,38 @@ class PrefetchController(StorageControllerInterface):
             l1_idx = self._get_l2_affinity_manager(adapter_idx)
             l1_manager = self._l1_managers[l1_idx]
 
-            loaded_keys = _gather_keys(request.key_groups, loaded)
             failed_keys = _gather_keys(request.key_groups, failed)
 
-            # Update L1 key status
-            for row, keys in _gather_keys_by_row(request.key_groups, loaded):
-                if keys:
-                    l1_manager.finish_write_and_reserve_read(
-                        keys, read_locks=row.num_kv_readers, tag=tag
-                    )
+            # Update L1 key status. A loaded key can still fail its
+            # write->read transition (its staging buffer was force-deleted, or
+            # the write reservation expired during a slow load). Such a key is
+            # NOT read-locked, so it must leave the hit set: advertising it
+            # would make the retriever's unsafe_read find it gone and fail the
+            # whole retrieve. Dropped cells count as a normal miss.
+            unlocked = loaded.zeros_like()
+            for row_idx, (row, keys) in enumerate(
+                _gather_keys_by_row(request.key_groups, loaded)
+            ):
+                if not keys:
+                    continue
+                lock_results = l1_manager.finish_write_and_reserve_read(
+                    keys, read_locks=row.num_kv_readers, tag=tag
+                )
+                for col, key in zip(
+                    loaded[row_idx].get_indices_list(), keys, strict=True
+                ):
+                    if lock_results[key][0] is not L1Error.SUCCESS:
+                        unlocked[row_idx].set(col)
+            num_unlocked = unlocked.popcount()
+            if num_unlocked:
+                logger.warning(
+                    "Prefetch: %d/%d loaded keys failed read-lock acquisition; "
+                    "dropping them from the hit set.",
+                    num_unlocked,
+                    loaded.popcount(),
+                )
+                loaded = loaded - unlocked
+            loaded_keys = _gather_keys(request.key_groups, loaded)
             # Loads count against the watermark until their reader is done.
             if loaded_keys:
                 l1_manager.track_prefetch_locked(loaded_keys)
