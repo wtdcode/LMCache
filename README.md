@@ -1,41 +1,74 @@
-# Fork notice: upstream-incompatible features (`vllm-backport` branch)
+# Fork notice: upstream-incompatible features (`vllm-backport-0.14` branch)
 
-This branch (`wtdcode/LMCache`, branch `vllm-backport`) carries features that
-**diverge from upstream LMCache behavior**. If you come from upstream, read
-this first; if you sync this branch onto upstream, re-audit every item.
+This branch (`wtdcode/LMCache`, branch `vllm-backport-0.14`) carries features
+that **diverge from upstream LMCache behavior**. It is the fork's
+`vllm-backport` series re-based onto upstream `dev` at `7af5be3d`
+(2026-11-27) and pairs with the vLLM fork branch `port-0.14`. If you come
+from upstream, read this first; if you sync this branch onto upstream,
+re-audit every item.
 
-1. **L2 startup adoption** (`a6dcba98`) — on server start, filesystem L2
-   adapters scan their directory and re-seed byte accounting + LRU from
+1. **L2 startup adoption** (`l2: adopt persisted objects ...`) — on server
+   start (and when an adapter is added at runtime), the `fs_native` L2
+   adapter scans its directory and re-seeds byte accounting + LRU from
    objects persisted by a previous run (oldest-first by mtime). Upstream
    restarts leave old objects servable but *unaccounted and unevictable*, so
    repeated restarts stack unaccounted generations until the disk fills.
    Default **on** (`"adopt_existing": true` in the fs_native adapter JSON);
    upstream has no such key. Caveat: adoption trusts the on-disk objects'
    layout — changing `--kv-cache-dtype`, the attention backend / kernel block
-   size, or PP topology reuses same-keyed objects with a different payload
+   size or PP topology reuses same-keyed objects with a different payload
    layout (a pre-existing upstream hazard); wipe the directory when changing
-   those, until the registration-time layout-fingerprint gate lands.
+   those.
 
-2. **Fail-closed rejection of spec decode + align-mode hybrid +
-   `max_num_batched_tokens > block_size`** (`7819a529`) — upstream accepts
-   this configuration; this fork rejects it at startup because multi-block
-   prefill steps store recurrent-state chunks that deterministically corrupt
-   later prefix hits (verified on Qwen3.8-Flash-Next FP8). Set
-   `--max-num-batched-tokens` equal to the unified block size, or disable
-   speculative decoding.
+2. **Chunk-boundary state-checkpoint requirement for recurrent/SWA hybrids**
+   (`require prefix-cache checkpoints on chunk boundaries`) — models with
+   prefix-cacheable Mamba or sliding-window KV groups must run vLLM with
+   `--prefix-cache-retention-interval` set to a divisor of the LMCache chunk
+   size (or dense retention); the connector refuses to start otherwise,
+   including at vLLM's default of `0`. Upstream starts and serves whatever
+   checkpoints happen to exist.
 
-3. **Chunk-boundary state-checkpoint requirement for recurrent/SWA hybrids**
-   (`982868b3`) — models with recurrent or sliding-window KV groups must run
-   vLLM with `--prefix-cache-retention-interval` set to a divisor of the
-   LMCache chunk size; the connector refuses to start otherwise. Upstream
-   silently serves hits without a state checkpoint at the boundary.
+3. **KV cache (un)registration on the affinity pool** (`run KV cache
+   (un)registration in the affinity pool`) — `register_kv_cache` /
+   `unregister_kv_cache` are `BLOCKING` handlers with client affinity instead
+   of `SERIALIZED`, so the workers of a large engine register concurrently.
+   Upstream registers one worker at a time.
 
-4. **GLM-5.3-Flash support** (`229928f5`, `821c0aab`, plus the unified-layout
-   series) — kernel-paged 4-dim MLA/indexer pools are re-viewed at
-   logical-block granularity and connector-private scratch groups (kpool
-   tail) are excluded from positional transfer. Upstream stores corrupt
-   bytes for these pools, so **GLM cache directories written by upstream (or
-   by this fork before `229928f5`) are invalid** — wipe them.
+4. **Fail-closed and robustness deltas in the vLLM integration** —
+   prefix-cacheable KV cache groups of an unknown kind are rejected at
+   startup (`reject prefix-cacheable KV cache groups of an unknown kind`);
+   specs without `tokens_per_state` no longer abort the group edits;
+   dim-0-padded views may carry any stride on a size-1 dim; the flat L0
+   allocation telemetry reports the first cacheable engine group instead of
+   group 0.
+
+5. **Prefetch hit set** (`drop loaded keys that fail read-lock acquisition`)
+   — a key loaded from L2 whose write->read lock transition fails is a miss,
+   not a hit the retriever then fails to read.
+
+**Dropped in favour of upstream since `vllm-backport-0.13`** (no longer fork
+behavior):
+
+- GLM-5.3-Flash / Qwen3.8-Flash-Next unified-layout support
+  (`tokens_per_state` slot compression, scratch-group exclusion and
+  zero-span handling, kernel-paged rank-4 MLA/indexer re-view, `BLHNC` /
+  `BLNHC` hints, per-layer leaf specs) is upstream `dd5dfca2` (#5042). The
+  fork's `_UnifiedAttentionViewEdit` is replaced by upstream's stride
+  tie-break in `attempt_permute_to_contiguous_view`, so the group edits are
+  consulted for Mamba-hybrid models only again, as upstream.
+- The spec-decode + align-mode hybrid + `max_num_batched_tokens >
+  block_size` startup rejection is gone: upstream `309614dc` (#5004) fixes
+  the root cause (the relocated speculative block is no longer stored as a
+  Mamba state), so that configuration is accepted again. **Not re-verified
+  on GPUs with the fork's MTP models** — validate hits against cold runs
+  before relying on it.
+- The scheduler heartbeat start fix is upstream `15595e06` (#5233).
+- The filesystem key codec module is upstream `c4e9e9e4` (#5989).
+
+Upstream changed key identity and object layouts between the two bases
+(model revision and LoRA tags, negotiated chunk size, per-object-group
+storage by default), so **wipe L2 directories when moving from
+`vllm-backport-0.13` to this branch**.
 
 Entries below marked upstream README content.
 
