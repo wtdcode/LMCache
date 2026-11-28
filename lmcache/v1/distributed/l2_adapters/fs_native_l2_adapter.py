@@ -268,6 +268,14 @@ def _make_adapter_class(native_cls):
             if not self._adopt_existing:
                 return 0
             adoptable = scan_adoptable_files(self._base_path)
+            # Record the sizes like a store does, so deleting an adopted key
+            # frees its bytes and storing it again is not counted twice.
+            with self._lock:
+                adoptable = [
+                    item for item in adoptable if item[0] not in self._key_sizes
+                ]
+                for key, size, _mtime in adoptable:
+                    self._key_sizes[key] = size
             for start in range(0, len(adoptable), _ADOPT_NOTIFY_BATCH):
                 batch = adoptable[start : start + _ADOPT_NOTIFY_BATCH]
                 self._notify_keys_stored(
