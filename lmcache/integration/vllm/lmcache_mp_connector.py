@@ -2082,6 +2082,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 lmcache_tokens_per_chunk,
                 self._group_tokens_per_block,
                 save_decode_cache=self._save_decode_cache,
+                boundary_state_groups=self._boundary_state_groups,
+                holds_boundary_state=self._holds_boundary_state,
             )
             if r_meta is not None:
                 # In lazy_offload mode, add to pending queue instead of immediate store
@@ -2140,6 +2142,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 lmcache_tokens_per_chunk,
                 self._group_tokens_per_block,
                 save_decode_cache=self._save_decode_cache,
+                boundary_state_groups=self._boundary_state_groups,
+                holds_boundary_state=self._holds_boundary_state,
             )
 
             if r_meta is not None:
@@ -2319,6 +2323,29 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             # only it.
             request_configs["lmcache.hint.unfull_chunk_grid"] = self._unfull_chunk_grid
         return request_configs
+
+    def _holds_boundary_state(self, block_id: int, boundary: int) -> bool:
+        """Return whether vLLM keyed a Mamba state block at ``boundary`` tokens.
+
+        A block keyed elsewhere holds a prefill checkpoint past (or a resumed
+        state before) its block boundary, and one without a key a transient
+        state; neither is the state a hit ending at ``boundary`` resumes from.
+
+        Args:
+            block_id: The state block's id in the GPU block pool.
+            boundary: The chunk end, in tokens.
+
+        Returns:
+            True if the block holds the state at ``boundary``, or the pool is
+            not bound and it cannot be checked.
+        """
+        pool = self._gpu_block_pool
+        if pool is None:
+            return True
+        return (
+            getattr(pool.blocks[block_id], "block_hash_num_tokens", boundary)
+            == boundary
+        )
 
     def _starts_a_block(self, token_idx: int) -> bool:
         """Return whether ``token_idx`` is the first token of a block in any group."""

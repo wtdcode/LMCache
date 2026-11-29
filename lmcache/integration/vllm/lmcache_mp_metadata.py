@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 import enum
@@ -354,6 +354,8 @@ class LMCacheMPRequestMetadata:
         group_tokens_per_block: list[int],
         *,
         save_decode_cache: bool = False,
+        boundary_state_groups: Collection[int] = (),
+        holds_boundary_state: Callable[[int, int], bool] | None = None,
     ) -> "LMCacheMPRequestMetadata | None":
         """
         Generate the store metadata for the current request tracker.
@@ -369,6 +371,15 @@ class LMCacheMPRequestMetadata:
             save_decode_cache: Whether to store chunks containing generated
                 tokens. Defaults to storing only complete chunks within the
                 initial prompt, including when decode fills its partial tail.
+            boundary_state_groups: Engine groups (align-mode Mamba) whose
+                block at a chunk end must hold the state at exactly that
+                boundary.
+            holds_boundary_state: ``(block id, boundary token count)`` ->
+                whether the engine keyed that block at that boundary. vLLM can
+                export a prefill checkpoint past the block boundary into the
+                boundary's slot; storing it would resume a hit from a state
+                that is tokens ahead. Such a block is stored as the null
+                block, like a skipped state slot.
 
         Returns:
             Metadata for newly storable chunks, or None when no complete
@@ -439,6 +450,21 @@ class LMCacheMPRequestMetadata:
                 start_token_idx,
                 end_token_idx,
             )
+            if holds_boundary_state is not None:
+                for group in boundary_state_groups:
+                    blocks_per_chunk = (
+                        lmcache_tokens_per_chunk // group_tokens_per_block[group]
+                    )
+                    for chunk_idx in range(num_chunks):
+                        slot = (chunk_idx + 1) * blocks_per_chunk - 1
+                        boundary = (
+                            start_token_idx + (chunk_idx + 1) * lmcache_tokens_per_chunk
+                        )
+                        block_id = block_ids[group][slot]
+                        if block_id != 0 and not holds_boundary_state(
+                            block_id, boundary
+                        ):
+                            block_ids[group][slot] = 0
             token_bytes = tracker.packed_token_ids()
             op = LoadStoreOp(
                 token_bytes=token_bytes,

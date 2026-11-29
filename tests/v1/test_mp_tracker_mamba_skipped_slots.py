@@ -67,3 +67,27 @@ def test_padded_nulls_are_appended_as_is():
     tracker.append_block_ids(([50, 51, 52], [0, 0, 20, 21, 22, 23, 24]))
     tracker.append_block_ids(([53], [0, 25]))
     assert tracker.allocated_block_ids[MAMBA] == [0, 0, 20, 21, 22, 23, 24, 0, 25]
+
+
+def test_state_block_keyed_past_its_boundary_is_nulled():
+    """A final prefill chunk [100, 337) exports its checkpoint at 320 into the
+    slot of boundary 300 (vLLM keys block 12 at 320). Chunk [200, 300) must not
+    carry that state: a hit ending at 300 would resume 20 tokens ahead."""
+    tracker = _tracker()
+    tracker.append_block_ids(([50], [10]))
+    tracker.increase_num_scheduled_tokens(100)
+    tracker.append_block_ids(([51, 52, 53], [0, 12, 13]))
+    tracker.increase_num_scheduled_tokens(237)
+    keyed_at = {10: 100, 12: 320}
+    meta = LMCacheMPRequestMetadata.GetStoreMetadata(
+        tracker,
+        BLOCK,
+        [BLOCK, BLOCK],
+        boundary_state_groups=[MAMBA],
+        holds_boundary_state=lambda block_id, boundary: (
+            keyed_at.get(block_id) == boundary
+        ),
+    )
+    assert meta is not None
+    assert (meta.op.start, meta.op.end) == (0, 300)
+    assert meta.op.block_ids == [[50, 51, 52], [10, 0, 0]]
