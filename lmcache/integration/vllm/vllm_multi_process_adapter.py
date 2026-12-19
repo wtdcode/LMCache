@@ -4,7 +4,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, NoReturn, Protocol
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol, cast
 import enum
 import os
 import threading
@@ -1708,7 +1708,12 @@ class LMCacheMPWorkerAdapter:
         """
         self.kv_caches = kv_caches
         transfer_ctx = self._create_transfer_context(kv_caches)
-        layout_hints = self._layout_hints
+        # Declare which kv worker registers, so the server keeps a layout per
+        # rank (pipeline-parallel stages differ in shape).
+        layout_hints = cast(
+            "LayoutHints",
+            {**(self._layout_hints or {}), "kv_worker_id": self.worker_id},
+        )
         try:
             # Register before publishing: a context becomes visible to the
             # transfer paths only once its transport exists, so a store

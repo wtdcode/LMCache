@@ -205,6 +205,38 @@ class TestIpcKeyToGroupedObjectKeys:
             (k for g in flat for k in g), key=repr
         )
 
+    def test_rank_layouts_override_the_group_layout(self):
+        """Pipeline-parallel stages hold differently shaped objects of one
+        group: each rank's row carries that rank's layout, and a rank or group
+        without an override keeps the group layout."""
+        attn = AttnWindowDesc(num_chunks_in_sw=[-1, 1], world_size=2)
+        other = MemoryLayoutDesc(shapes=[torch.Size([5, 3])], dtypes=[torch.float16])
+        plain = ipc_key_to_grouped_object_keys(
+            _ipc_key(2),
+            [b"c0"],
+            [0, 1],
+            {0: LAYOUT, 1: LAYOUT},
+            attn,
+            DEFAULT_SHARD_REPLICATION_DESC,
+        )
+        ranks = [r.keys[0].kv_rank for r in plain[:2]]
+        rows = ipc_key_to_grouped_object_keys(
+            _ipc_key(2),
+            [b"c0"],
+            [0, 1],
+            {0: LAYOUT, 1: LAYOUT},
+            attn,
+            DEFAULT_SHARD_REPLICATION_DESC,
+            rank_group_layout_descs={ranks[1]: {0: other}},
+        )
+        assert [(r.object_group_id, r.keys[0].kv_rank) for r in rows] == [
+            (0, ranks[0]),
+            (0, ranks[1]),
+            (1, ranks[0]),
+            (1, ranks[1]),
+        ]
+        assert [r.layout_desc for r in rows] == [LAYOUT, other, LAYOUT, LAYOUT]
+
     def test_worker_specific_key_yields_one_row_per_group(self):
         attn = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=2)
         rows = ipc_key_to_grouped_object_keys(

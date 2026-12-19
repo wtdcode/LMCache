@@ -469,6 +469,7 @@ def lookup_module(storage_manager):
         num_chunks_in_sw=[-1]
     )
     ctx.layout_desc_registry.find_group_layout_descs.return_value = {0: LAYOUT}
+    ctx.layout_desc_registry.find_rank_group_layout_descs.return_value = {}
     ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
         DEFAULT_SHARD_REPLICATION_DESC
     )

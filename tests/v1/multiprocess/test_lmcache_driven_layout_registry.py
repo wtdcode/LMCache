@@ -377,3 +377,105 @@ def test_registry_rejects_shard_replication_not_matching_object_groups() -> None
             attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1, 2]),
             shard_replication_desc=ShardReplicationDesc(group_tp_replicas=(4,)),
         )
+
+
+def test_registration_keeps_each_declared_ranks_group_layouts(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_lmcache_native: Any,
+) -> None:
+    """Pipeline-parallel stages own different layers: the registry keeps the
+    group layouts of every rank that declares its worker id, while the
+    pair-level layouts follow the latest registration."""
+    # First Party
+    from lmcache.v1.common.custom_types import EngineType
+    from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+    from lmcache.v1.multiprocess.modules import (
+        lmcache_driven_transfer as lmcache_driven_transfer_mod,
+    )
+
+    stage_layouts = {
+        0: MemoryLayoutDesc(shapes=[torch.Size([22, 16, 32])], dtypes=[torch.uint8]),
+        1: MemoryLayoutDesc(shapes=[torch.Size([19, 16, 32])], dtypes=[torch.uint8]),
+    }
+    ctx = MagicMock()
+    ctx.default_chunk_size = 256
+    ctx.hash_algorithm_name = "blake3"
+    ctx.layout_desc_registry = LayoutDescRegistry()
+    registering: list[int] = []
+
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod,
+        "DeviceHostFuncDispatcher",
+        _FakeDeviceHostFuncDispatcher,
+    )
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod,
+        "create_cache_context",
+        lambda *args, **kwargs: _FakeGPUContext(),
+    )
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod,
+        "get_layout_desc",
+        lambda gpu_context, num_tokens, object_group_id=0: stage_layouts[
+            registering[-1]
+        ],
+    )
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod,
+        "get_unfull_chunk_layout_desc",
+        lambda gpu_context, object_group_id: stage_layouts[registering[-1]],
+    )
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod.torch_dev,
+        "empty_cache",
+        lambda: None,
+        raising=False,
+    )
+
+    module = lmcache_driven_transfer_mod.LMCacheDrivenTransferModule(ctx)
+    for worker_id in (0, 1):
+        registering.append(worker_id)
+        module.register_kv_cache(
+            10 + worker_id,
+            [],
+            "pp-model",
+            2,
+            EngineType.VLLM,
+            {"kv_worker_id": worker_id},
+            [],
+            event_profile=None,
+            chunk_size=256,
+        )
+
+    def rank(worker_id: int) -> int:
+        return ObjectKey.ComputeKVRank(
+            world_size=2,
+            global_rank=worker_id,
+            local_world_size=2,
+            local_rank=worker_id,
+        )
+
+    registry = ctx.layout_desc_registry
+    assert registry.find_group_layout_descs("pp-model", 2) == {0: stage_layouts[1]}
+    assert registry.find_rank_group_layout_descs("pp-model", 2) == {
+        rank(0): {0: stage_layouts[0]},
+        rank(1): {0: stage_layouts[1]},
+    }
+
+    module.unregister_kv_cache(10)
+    module.unregister_kv_cache(11)
+    assert registry.find_rank_group_layout_descs("pp-model", 2) == {}
+
+
+def test_registration_without_worker_id_keeps_no_rank_layouts() -> None:
+    """Engines that do not declare a worker id keep the pair-level layouts only."""
+    # First Party
+    from lmcache.v1.distributed.api import MemoryLayoutDesc
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+
+    layout = MemoryLayoutDesc(shapes=[torch.Size([2, 4])], dtypes=[torch.float16])
+    registry = LayoutDescRegistry()
+    registry.register("m", 2, layout, chunk_size=256, hash_algorithm="blake3")
+    assert registry.find_rank_group_layout_descs("m", 2) == {}
+    assert registry.find_rank_group_layout_descs("missing", 2) == {}

@@ -469,6 +469,11 @@ class LookupModule(DiscoverableModule):
                 group_layout_descs,
                 attn_desc,
                 shard_replication_desc,
+                rank_group_layout_descs=(
+                    self._ctx.layout_desc_registry.find_rank_group_layout_descs(
+                        model_name, world_size
+                    )
+                ),
             ),
         )
         handle = self._ctx.storage_manager.submit_prefetch_task(

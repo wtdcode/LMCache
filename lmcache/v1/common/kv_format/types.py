@@ -45,9 +45,14 @@ class LayoutHints(TypedDict, total=False):
         tokens_per_block: Tokens per paged block. Used by TRT-LLM to reshape
             its pool tensor.
         head_dim: Per-head dimension. Used by TRT-LLM (same).
+        kv_worker_id: The worker id this registration's requests carry
+            (``IPCCacheServerKey.worker_id``). Lets the server size each
+            rank's prefetched objects with that rank's own layout when ranks
+            differ (pipeline-parallel stages own different layers).
     """
 
     kv_layout: KVLayoutName
     num_kv_heads: int
     tokens_per_block: int
     head_dim: int
+    kv_worker_id: int

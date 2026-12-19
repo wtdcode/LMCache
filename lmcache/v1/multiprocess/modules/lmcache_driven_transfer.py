@@ -660,6 +660,17 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             for gid in range(num_object_groups)
         }
         attn_desc = kv_groups_manager.get_attn_desc()
+        kv_worker_id = (layout_hints or {}).get("kv_worker_id")
+        kv_rank = (
+            None
+            if kv_worker_id is None
+            else ObjectKey.ComputeKVRank(
+                world_size=world_size,
+                global_rank=kv_worker_id,
+                local_world_size=world_size,
+                local_rank=kv_worker_id,
+            )
+        )
         try:
             self._ctx.layout_desc_registry.register(
                 model_name,
@@ -673,6 +684,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 shard_replication_desc=_fold_shard_replication_desc(
                     kv_groups_manager.object_groups, engine_group_infos
                 ),
+                kv_rank=kv_rank,
             )
         except ValueError:
             cache_context.close()

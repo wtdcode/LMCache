@@ -2,7 +2,7 @@
 """Shared context and layout descriptor registry for engine modules."""
 
 # Standard
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TypedDict
 import threading
 
@@ -50,6 +50,12 @@ class _LayoutDescEntry:
     shard_replication_desc: ShardReplicationDesc = DEFAULT_SHARD_REPLICATION_DESC
     """How each object group is spread over the kv ranks; the default stores
     every group per rank."""
+    rank_group_layout_descs: dict[int, dict[int, MemoryLayoutDesc]] = field(
+        default_factory=dict
+    )
+    """Group layouts per ``kv_rank``, from registrations that declared their
+    rank. Ranks may differ (pipeline-parallel stages own different layers),
+    while ``group_layout_descs`` keeps the latest registration's shapes only."""
 
 
 def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) -> None:
@@ -143,6 +149,7 @@ class LayoutDescRegistry:
         group_layout_descs: dict[int, MemoryLayoutDesc] | None = None,
         group_unfull_chunk_layout_descs: dict[int, MemoryLayoutDesc] | None = None,
         shard_replication_desc: ShardReplicationDesc = DEFAULT_SHARD_REPLICATION_DESC,
+        kv_rank: int | None = None,
     ) -> None:
         """Register a layout descriptor for a (model_name, world_size) pair.
 
@@ -167,6 +174,10 @@ class LayoutDescRegistry:
             shard_replication_desc: How each object group is spread over the kv ranks.
                 Empty (the default) stores every group per rank; otherwise it
                 describes every object group of ``attn_desc``.
+            kv_rank: The ``ObjectKey.kv_rank`` the registering worker stores
+                under, if it declared its worker id. Its group layouts are
+                kept for that rank, so a prefetch sizes each rank's objects
+                with the rank's own shapes.
 
         Raises:
             ValueError: If the chunk size or hash algorithm conflicts with an
@@ -188,6 +199,7 @@ class LayoutDescRegistry:
             group_layout_descs = {
                 gid: layout_desc for gid in range(attn_desc.num_object_groups)
             }
+        rank_layouts = {} if kv_rank is None else {kv_rank: dict(group_layout_descs)}
         with self._lock:
             entry = self._registry.get(key)
             if entry is None:
@@ -202,6 +214,7 @@ class LayoutDescRegistry:
                     group_layout_descs=group_layout_descs,
                     group_unfull_chunk_layout_descs=group_unfull_chunk_layout_descs,
                     shard_replication_desc=shard_replication_desc,
+                    rank_group_layout_descs=rank_layouts,
                 )
                 return
 
@@ -222,6 +235,7 @@ class LayoutDescRegistry:
             entry.group_layout_descs = group_layout_descs
             entry.group_unfull_chunk_layout_descs = group_unfull_chunk_layout_descs
             entry.shard_replication_desc = shard_replication_desc
+            entry.rank_group_layout_descs.update(rank_layouts)
             entry.ref_count += 1
 
     def unregister(self, model_name: str, world_size: int) -> None:
@@ -303,6 +317,28 @@ class LayoutDescRegistry:
             if entry is None:
                 return None
             return entry.group_layout_descs
+
+    def find_rank_group_layout_descs(
+        self, model_name: str, world_size: int
+    ) -> dict[int, dict[int, MemoryLayoutDesc]]:
+        """Look up the group layouts of every rank that declared its ``kv_rank``.
+
+        Args:
+            model_name: The model name.
+            world_size: Registered KV world size.
+
+        Returns:
+            ``kv_rank -> object_group_id -> layout``; empty when the pair is
+            not registered or no registration declared a rank.
+        """
+        with self._lock:
+            entry = self._registry.get((model_name, world_size))
+            if entry is None:
+                return {}
+            return {
+                rank: dict(layouts)
+                for rank, layouts in entry.rank_group_layout_descs.items()
+            }
 
     def find_group_shard_geometry(
         self, model_name: str, world_size: int

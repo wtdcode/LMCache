@@ -963,6 +963,7 @@ def ipc_key_to_grouped_object_keys(
     attn_desc: AttnWindowDesc,
     shard_replication_desc: ShardReplicationDesc,
     chunk_size: int | None = None,
+    rank_group_layout_descs: dict[int, dict[int, MemoryLayoutDesc]] | None = None,
 ) -> list[GroupedObjectKeys]:
     """Expand an IPC key and its chunk hashes into prefetch key rows.
 
@@ -986,6 +987,10 @@ def ipc_key_to_grouped_object_keys(
             that shard.
         chunk_size: Effective full chunk size when ``chunk_hashes``
             identify unfull chunks; adds it as an internal identity tag.
+        rank_group_layout_descs: ``kv_rank -> object_group_id -> layout``
+            overrides of ``group_layout_descs`` for ranks whose objects are
+            shaped differently (pipeline-parallel stages own different
+            layers). A rank or group missing here uses ``group_layout_descs``.
 
     Returns:
         ``len(object_group_ids) * num_ranks`` rows, group-major / rank-minor.
@@ -1005,6 +1010,7 @@ def ipc_key_to_grouped_object_keys(
     extra_attributes = (
         ipc_key.request_configs if ipc_key.request_configs is not None else {}
     )
+    rank_layouts = rank_group_layout_descs or {}
     rows: list[GroupedObjectKeys] = []
     for object_group_id in object_group_ids:
         layout_desc = group_layout_descs.get(object_group_id)
@@ -1040,7 +1046,9 @@ def ipc_key_to_grouped_object_keys(
                         for chunk_hash in chunk_hashes
                     ],
                     object_group_id=object_group_id,
-                    layout_desc=layout_desc,
+                    layout_desc=rank_layouts.get(kv_rank, {}).get(
+                        object_group_id, layout_desc
+                    ),
                     sliding_window_size=window,
                     num_kv_readers=num_kv_readers,
                 )
