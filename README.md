@@ -46,6 +46,16 @@ re-audit every item.
    — a key loaded from L2 whose write->read lock transition fails is a miss,
    not a hit the retriever then fails to read.
 
+6. **Per-rank object layouts** (`size prefetched objects with each kv rank's
+   own layout`) — the vLLM adapter declares its kv worker id at registration
+   (`kv_worker_id` layout hint) and the server keeps the object-group layouts
+   per kv rank, so an L2 -> L1 prefetch sizes each rank's objects with that
+   rank's shapes. Needed under pipeline parallelism, where the stages own
+   different layers: upstream keeps one layout per (model, world size), the
+   last registration wins, and L2 hits of the other stage fail ("incomplete
+   read") or come up short. The warm-prefetch HTTP API and blend still use
+   the pair-level layouts.
+
 **Dropped in favour of upstream since `vllm-backport-0.13`** (no longer fork
 behavior):
 
