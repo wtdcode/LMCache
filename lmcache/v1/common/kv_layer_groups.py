@@ -436,7 +436,11 @@ class KVLayerGroupsManager:
                 if info is not None and info.tokens_per_block > 0
                 else bs
             )
-            sw_size_tokens = info.sw_size_tokens if info is not None else -1
+            sw_size_tokens = self._block_aligned_subchunk_window(
+                info.sw_size_tokens if info is not None else -1,
+                tokens_per_block,
+                lmcache_tokens_per_chunk,
+            )
 
             self._validate_block_chunk_size_config(
                 group_idx,
@@ -726,6 +730,34 @@ class KVLayerGroupsManager:
                 key=lambda kv: (kv[0].extra_tag != 0, kv[1][0]),
             )
         ]
+
+    @staticmethod
+    def _block_aligned_subchunk_window(
+        sw_size_tokens: int, tokens_per_block: int, lmcache_tokens_per_chunk: int
+    ) -> int:
+        """Round a sub-chunk sliding window up to whole paged blocks.
+
+        Blocks transfer whole, so a window that ends inside a block is carried
+        by the blocks that cover it (e.g. the 4-token short-conv state of
+        Inkling 2 in 16-token blocks keeps each chunk's last block).
+
+        Args:
+            sw_size_tokens: The engine's sliding window in tokens, ``-1`` if
+                the group is not sliding-window.
+            tokens_per_block: Logical tokens per paged block of the group.
+            lmcache_tokens_per_chunk: The LMCache chunk size in tokens.
+
+        Returns:
+            The window to keep per chunk; unchanged unless it is a sub-chunk
+            window that does not cover whole blocks.
+        """
+        if (
+            tokens_per_block > 0
+            and 0 < sw_size_tokens < lmcache_tokens_per_chunk
+            and sw_size_tokens % tokens_per_block != 0
+        ):
+            return -(-sw_size_tokens // tokens_per_block) * tokens_per_block
+        return sw_size_tokens
 
     @staticmethod
     def _validate_block_chunk_size_config(

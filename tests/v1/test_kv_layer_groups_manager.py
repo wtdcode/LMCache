@@ -392,6 +392,25 @@ class TestValidateBlockChunkSizeConfig:
         with pytest.raises(ValueError, match="lmcache_tokens_per_chunk"):
             self._validate(slots=1, tokens=96, chunk=256)
 
+    @pytest.mark.parametrize(
+        "sw,tokens,chunk,expected",
+        [
+            (4, 16, 1024, 16),  # Inkling 2 short-conv state: last block
+            (100, 16, 256, 112),
+            (64, 16, 256, 64),  # already whole blocks
+            (-1, 16, 256, -1),  # full attention
+            (1000, 16, 256, 1000),  # window >= chunk: no sub-chunk transfer
+            (4, 0, 256, 4),  # engine did not report tokens_per_block
+        ],
+    )
+    def test_subchunk_window_is_rounded_up_to_whole_blocks(
+        self, sw: int, tokens: int, chunk: int, expected: int
+    ):
+        aligned = KVLayerGroupsManager._block_aligned_subchunk_window(sw, tokens, chunk)
+        assert aligned == expected
+        if tokens:
+            self._validate(slots=tokens, tokens=tokens, chunk=chunk, sw=aligned)
+
     def test_subchunk_window_not_block_aligned_raises(self):
         # A sub-chunk window of 100 tokens does not cover whole 16-token
         # blocks, so the transfer slot count would disagree with the kept
@@ -728,15 +747,23 @@ class TestKernelAndObjectGroups:
         )
         assert [g.sw_size_tokens for g in manager.kernel_groups] == [-1, 64]
 
-    def test_subchunk_window_not_block_aligned_rejected(self):
+    def test_subchunk_window_not_block_aligned_keeps_whole_blocks(self):
         # A 64-token window over 256-slot blocks does not cover whole blocks;
-        # construction fails loudly instead of mistransferring.
+        # the group keeps the block that covers it (here the whole chunk).
         tensors = [torch.randn(2, 32, 256, 8, 64, dtype=torch.float16)]
-        with pytest.raises(ValueError, match="sliding window"):
-            _build_manager(
-                tensors,
-                engine_group_infos=[EngineGroupInfo(0, (0,), sw_size_tokens=64)],
-            )
+        manager = _build_manager(
+            tensors,
+            engine_group_infos=[EngineGroupInfo(0, (0,), sw_size_tokens=64)],
+        )
+        assert [g.sw_size_tokens for g in manager.kernel_groups] == [256]
+        # The short-conv state of Inkling 2: 4 tokens in 16-slot blocks.
+        tensors = [torch.randn(2, 32, 16, 8, 64, dtype=torch.float16)]
+        manager = _build_manager(
+            tensors,
+            engine_group_infos=[EngineGroupInfo(0, (0,), sw_size_tokens=4)],
+        )
+        assert [g.sw_size_tokens for g in manager.kernel_groups] == [16]
+        assert manager.get_subchunk_sw_size_tokens(0) == 16
 
     def test_subchunk_sw_size_tokens(self):
         # lmcache chunk size is 256 (default), 32-slot blocks. Sub-chunk
